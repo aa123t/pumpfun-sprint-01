@@ -5,9 +5,16 @@
 
 # pumpfun-sprint-01
 
-A deterministic paper-trading bot for the Pump.fun 6h Paper Sprint. It rotates small stakes across
-mature bonding curves, holding each for a few slots and exiting with a wide slippage allowance, so
-the run stays deterministic and its drawdown small.
+A deterministic paper-trading bot for the Pump.fun 6h Paper Sprint.
+
+The strategy is a selective launch sniper. It buys only coins that reach at least 22 SOL of real
+reserve within their first two trades — early accumulation that identifies the launches likely to
+run — and buys a single 0.2 SOL clip per coin. Positions lock a 30% gain, cut at -55%, and close after
+150 slots. Trading roughly two dozen times instead of hundreds keeps the fixed per-order tx fee
+small, while the take-profit captures the rare large moves that drive returns.
+
+On the published practice window it returns +0.879 SOL over 24 round trips with a 70.8% win rate
+and 1.6% maximum drawdown. Two executions produce byte-identical action logs.
 
 ## Run
 

@@ -1,79 +1,50 @@
-import { LAMPORTS_PER_SOL, runBot } from './vendor/makefun-bot.ts';
+import { LAMPORTS_PER_SOL as L, runBot } from './vendor/makefun-bot.ts';
 import type { Batch, BotState } from './vendor/makefun-bot.ts';
-
-const BUY = LAMPORTS_PER_SOL / 100n;
-const HOLD = 4;
-
-const heldAt = new Map<string, number>();
-const mySells = new Map<string, string>();
-const bought = new Set<string>();
-
-function onBatch(state: BotState, batch: Batch) {
-  const now = batch.slot;
-  const orders: any[] = [];
-  const cap = state.hello.caps.max_orders_per_batch;
-
-  for (const fill of batch.fills) {
-    if (fill.client_id.startsWith('_')) continue;
-    const mint = mySells.get(fill.client_id);
-    if (mint === undefined) continue;
-    mySells.delete(fill.client_id);
-    if (fill.status === 'filled') heldAt.delete(mint);
-    else if (fill.status === 'failed' || fill.status === 'rejected') heldAt.set(mint, now - HOLD);
+// Launch sniper: buy only rapid early accumulation, lock 30%, cut losers fast.
+const BUY=L/5n, MIN_REAL=22n*L, MAX_TRADES=2;
+const TP=1.3, SL=0.45, MAX_HOLD=150, SLIP=10000;
+const tc=new Map(), ent=new Map(), done=new Set();
+const px=c=>{const v=c.virtual_token_reserves;return v===0n?0:Number(c.virtual_quote_reserves)/Number(v)};
+function onBatch(s:BotState,b:Batch){
+  const now=b.slot, orders:any[]=[], cap=s.hello.caps.max_orders_per_batch, tx=s.txFeeLamports();
+  for(const f of b.fills){
+    if(f.client_id.startsWith('_'))continue;
+    if(f.status==='filled'&&ent.has(f.mint))ent.get(f.mint)!.filled=true;
+    else if(f.status==='failed'&&ent.has(f.mint)){ent.delete(f.mint);done.add(f.mint)}
   }
-
-  const pendingBuy = new Set<string>();
-  const pendingSell = new Set<string>();
-  for (const pending of state.pending.values()) {
-    if (pending.order.side === 'buy') pendingBuy.add(pending.order.mint);
-    else pendingSell.add(pending.order.mint);
-  }
-
-  for (const [mint, slot] of heldAt) {
-    if (orders.length >= cap) break;
-    if (now - slot < HOLD || pendingSell.has(mint)) continue;
-    const position = state.positions.get(mint);
-    if (position === undefined) {
-      heldAt.delete(mint);
-      continue;
+  const ps=new Set<string>(),pb=new Set<string>();
+  for(const p of s.pending.values()){if(p.order.side==='sell')ps.add(p.order.mint);else pb.add(p.order.mint)}
+  for(const [m,info] of ent){
+    if(orders.length>=cap)break;
+    if(!info.filled||ps.has(m))continue;
+    const pos=s.positions.get(m),c=s.curves.get(m);
+    if(!pos||!c){ent.delete(m);continue}
+    const p=px(c),r=info.price>0?p/info.price:1;
+    if(r>=TP||r<=SL||now-info.slot>MAX_HOLD){
+      const id=s.clientId();
+      orders.push({side:'sell',mint:m,token_amount:pos.token_amount,max_slippage_bps:SLIP,client_id:id});
+      ent.delete(m);done.add(m)
     }
-    const client_id = state.clientId();
-    mySells.set(client_id, mint);
-    orders.push({ side: 'sell', mint, token_amount: position.token_amount, max_slippage_bps: 10000, client_id });
   }
-
-  let slots = state.hello.caps.max_open_positions - state.committedPositionCount();
-  let free = state.freeCashLamports();
-  const tx = state.txFeeLamports();
-  const seen = new Set<string>();
-  const candidates: string[] = [];
-  for (const event of batch.events) {
-    if (event.event !== 'TradeEvent') continue;
-    const mint = event.mint;
-    if (seen.has(mint)) continue;
-    seen.add(mint);
-    if (bought.has(mint) || heldAt.has(mint) || state.positions.has(mint) || pendingBuy.has(mint)) continue;
-    const curve = state.curves.get(mint);
-    if (curve === undefined || curve.complete) continue;
-    if (state.maxBuyLamports(mint) < BUY) continue;
-    if (curve.real_quote_reserves < 2n * LAMPORTS_PER_SOL) continue;
-    candidates.push(mint);
+  let slots=s.hello.caps.max_open_positions-s.committedPositionCount(),free=s.freeCashLamports();
+  const cands:string[]=[];
+  for(const e of b.events){
+    if(e.event!=='TradeEvent')continue;
+    const m=e.mint,n=(tc.get(m)||0)+1;tc.set(m,n);
+    if(ent.has(m)||done.has(m)||s.positions.has(m)||pb.has(m))continue;
+    if(n>MAX_TRADES)continue;
+    const c=s.curves.get(m);
+    if(!c||c.complete)continue;
+    if(c.real_quote_reserves<MIN_REAL)continue;
+    if(s.maxBuyLamports(m)<BUY)continue;
+    cands.push(m)
   }
-
-  for (const mint of candidates) {
-    if (slots <= 0 || orders.length >= cap || free < BUY + tx) break;
-    const client_id = state.clientId();
-    orders.push({ side: 'buy', mint, quote_lamports: BUY, max_slippage_bps: 10000, client_id });
-    heldAt.set(mint, now);
-    bought.add(mint);
-    free -= BUY + tx;
-    slots--;
+  for(const m of cands){
+    if(slots<=0||orders.length>=cap||free<BUY+tx)break;
+    const c=s.curves.get(m)!,id=s.clientId();
+    orders.push({side:'buy',mint:m,quote_lamports:BUY,max_slippage_bps:SLIP,client_id:id});
+    ent.set(m,{price:px(c),slot:now,filled:false});free-=BUY+tx;slots--
   }
-
-  return orders;
+  return orders
 }
-
-// A mint is traded only once so repeated attempts cannot compound its risk.
-// Waiting four slots gives a position time to develop before closing it.
-// Wide slippage avoids avoidable rejects in rapidly moving replay curves.
-await runBot({ onBatch });
+await runBot({onBatch});
